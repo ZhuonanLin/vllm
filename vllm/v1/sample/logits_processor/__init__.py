@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
-from vllm.logits_process import LogitsProcessor as RequestLogitsProcessor
+from vllm.logits_process import (
+    LogitsProcessor as RequestLogitsProcessor,
+    get_trie_logits_processor,
+    validate_trie_constraint_extra_args,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.torch_utils import guard_cuda_initialization
 from vllm.v1.sample.logits_processor.builtin import (
@@ -341,6 +345,24 @@ class AdapterLogitsProcessor(LogitsProcessor):
                     # Modify logits tensor row in-place if necessary
                     logits[req_idx] = new_logits
         return logits
+
+
+class TrieConstraintAdapterLogitsProcessor(AdapterLogitsProcessor):
+    @classmethod
+    def validate_params(cls, sampling_params: SamplingParams):
+        validate_trie_constraint_extra_args(sampling_params.extra_args)
+
+    def is_argmax_invariant(self) -> bool:
+        return False
+
+    def new_req_logits_processor(
+        self,
+        params: SamplingParams,
+    ) -> RequestLogitsProcessor | None:
+        return get_trie_logits_processor(params.extra_args)
+
+
+BUILTIN_LOGITS_PROCESSORS.append(TrieConstraintAdapterLogitsProcessor)
 
 
 __all__ = [

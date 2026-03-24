@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from vllm.beam_search import (
     BeamSearchOutput,
     BeamSearchSequence,
     create_sort_beams_key_function,
+    get_decoder_prompt_token_ids,
 )
 from vllm.config import (
     AttentionConfig,
@@ -63,6 +65,11 @@ from vllm.inputs import (
     TokensPrompt,
 )
 from vllm.logger import init_logger
+from vllm.logits_process import get_trie_constraint_completion_suffix
+from vllm.logits_process import get_trie_constraint_forced_prefix_ids
+from vllm.logits_process import with_trie_constraint_prompt_len
+from vllm.logits_process import with_trie_constraint_forced_prefix_consumed
+from vllm.logits_process import get_trie_constraint_max_generation_tokens
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.outputs import (
@@ -103,6 +110,11 @@ _O = TypeVar(
 )
 _P = TypeVar("_P", bound=SamplingParams | PoolingParams | None)
 _R = TypeVar("_R", default=Any)
+
+
+def _trie_constraint_debug_enabled() -> bool:
+    debug_value = os.environ.get("VLLM_TRIE_CONSTRAINT_DEBUG", "")
+    return debug_value.lower() in {"1", "true", "yes", "on"}
 
 
 class LLM:
@@ -712,6 +724,16 @@ class LLM:
         temperature = params.temperature
         ignore_eos = params.ignore_eos
         length_penalty = params.length_penalty
+        forced_prefix_ids = get_trie_constraint_forced_prefix_ids(params.extra_args)
+        runtime_extra_args = with_trie_constraint_forced_prefix_consumed(
+            params.extra_args
+        )
+        trie_max_tokens = get_trie_constraint_max_generation_tokens(
+            params.extra_args,
+            include_forced_prefix=False,
+        )
+        if trie_max_tokens is not None:
+            max_tokens = min(max_tokens, trie_max_tokens)
 
         tokenizer = self.renderer.get_tokenizer()
         eos_token_id = tokenizer.eos_token_id
@@ -730,15 +752,33 @@ class LLM:
         if concurrency_limit is None:
             concurrency_limit = len(engine_inputs)
 
+        if params.extra_args and _trie_constraint_debug_enabled():
+            logger.info(
+                "Beam search start: prompts=%d beam_width=%d max_tokens=%d "
+                "concurrency_limit=%d trie_max_tokens=%s",
+                len(engine_prompts),
+                beam_width,
+                max_tokens,
+                concurrency_limit,
+                trie_max_tokens,
+            )
+
         # generate 2 * beam_width candidates at each step
         # following the huggingface transformers implementation
         # at https://github.com/huggingface/transformers/blob/e15687fffe5c9d20598a19aeab721ae0a7580f8a/src/transformers/generation/beam_search.py#L534 # noqa
-        sampling_params = SamplingParams(
-            logprobs=2 * beam_width,
-            max_tokens=1,
-            temperature=temperature,
-            skip_clone=True,  # Internal beam search, safe to skip clone
-        )
+        def build_sampling_params(beam: BeamSearchSequence) -> SamplingParams:
+            prompt_len = len(get_decoder_prompt_token_ids(beam.orig_prompt))
+            return SamplingParams(
+                logprobs=2 * beam_width,
+                max_tokens=1,
+                temperature=temperature,
+                extra_args=with_trie_constraint_prompt_len(
+                    runtime_extra_args,
+                    prompt_len,
+                ),
+                skip_clone=True,  # Internal beam search, safe to skip clone
+            )
+
         instances: list[BeamSearchInstance] = []
 
         for lora_req, prompt in zip(lora_requests, engine_inputs):
@@ -752,6 +792,8 @@ class LLM:
                     prompt,
                     lora_request=lora_req,
                     logprobs=None,
+                    initial_tokens=get_decoder_prompt_token_ids(prompt)
+                    + forced_prefix_ids,
                 ),
             )
 
@@ -768,14 +810,37 @@ class LLM:
                     "may finish early due to stopping conditions. It does not "
                     "reflect instance-level progress."
                 )
-            for _ in token_iter:
-                all_beams: list[BeamSearchSequence] = list(
-                    sum((instance.beams for instance in instances_batch), [])
-                )
+            for step in token_iter:
+                all_beams: list[BeamSearchSequence] = []
+                active_beam_counts: list[int] = []
+                for instance in instances_batch:
+                    active_instance_beams: list[BeamSearchSequence] = []
+                    for beam in instance.beams:
+                        base_prompt_token_ids = get_decoder_prompt_token_ids(
+                            beam.orig_prompt
+                        )
+                        completion_suffix = get_trie_constraint_completion_suffix(
+                            runtime_extra_args,
+                            base_prompt_token_ids,
+                            beam.tokens[len(base_prompt_token_ids) :],
+                        )
+                        if completion_suffix is not None:
+                            instance.completed.append(
+                                BeamSearchSequence(
+                                    beam.orig_prompt,
+                                    tokens=beam.tokens + completion_suffix,
+                                    logprobs=list(beam.logprobs),
+                                    lora_request=beam.lora_request,
+                                    cum_logprob=beam.cum_logprob,
+                                )
+                            )
+                        else:
+                            all_beams.append(beam)
+                            active_instance_beams.append(beam)
+                    instance.beams = active_instance_beams
+                    active_beam_counts.append(len(active_instance_beams))
                 pos = [0] + list(
-                    itertools.accumulate(
-                        len(instance.beams) for instance in instances_batch
-                    )
+                    itertools.accumulate(active_beam_counts)
                 )
                 instance_start_and_end: list[tuple[int, int]] = list(
                     zip(pos[:-1], pos[1:])
@@ -784,15 +849,32 @@ class LLM:
                 if len(all_beams) == 0:
                     break
 
+                if params.extra_args and _trie_constraint_debug_enabled():
+                    logger.info(
+                        "Beam search step %d/%d: batch_instances=%d active_beams=%d",
+                        step + 1,
+                        max_tokens,
+                        len(instances_batch),
+                        len(all_beams),
+                    )
+
                 # only runs for one step
                 # we don't need to use tqdm here
                 output = self._render_and_run_requests(
                     prompts=(beam.get_prompt() for beam in all_beams),
-                    params=self._params_to_seq(sampling_params, len(all_beams)),
+                    params=[build_sampling_params(beam) for beam in all_beams],
                     output_type=RequestOutput,
                     lora_requests=[beam.lora_request for beam in all_beams],
                     use_tqdm=False,
                 )
+
+                if params.extra_args and _trie_constraint_debug_enabled():
+                    logger.info(
+                        "Beam search step %d/%d completed engine call: outputs=%d",
+                        step + 1,
+                        max_tokens,
+                        len(output),
+                    )
 
                 for (start, end), instance in zip(
                     instance_start_and_end, instances_batch

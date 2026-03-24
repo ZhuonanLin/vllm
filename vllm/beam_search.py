@@ -15,6 +15,13 @@ from vllm.logprobs import Logprob
 from vllm.lora.request import LoRARequest
 
 
+def get_decoder_prompt_token_ids(
+    prompt: TokensInput | MultiModalInput | EncoderDecoderInput,
+) -> list[int]:
+    decoder_prompt = prompt if prompt["type"] != "enc_dec" else prompt["decoder_prompt"]
+    return decoder_prompt["prompt_token_ids"]
+
+
 @dataclass
 class BeamSearchSequence:
     """A sequence for beam search.
@@ -115,12 +122,11 @@ class BeamSearchInstance:
         prompt: TokensInput | MultiModalInput | EncoderDecoderInput,
         lora_request: LoRARequest | None = None,
         logprobs: list[dict[int, Logprob]] | None = None,
+        initial_tokens: list[int] | None = None,
         **kwargs,
     ):
-        decoder_prompt = (
-            prompt if prompt["type"] != "enc_dec" else prompt["decoder_prompt"]
-        )
-        initial_tokens = decoder_prompt["prompt_token_ids"]
+        if initial_tokens is None:
+            initial_tokens = get_decoder_prompt_token_ids(prompt)
 
         self.beams: list[BeamSearchSequence] = [
             BeamSearchSequence(

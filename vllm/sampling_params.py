@@ -926,3 +926,5 @@ class BeamSearchParams(
     temperature: float = 0.0
     length_penalty: float = 1.0
     include_stop_str_in_output: bool = False
+    extra_args: dict[str, Any] | None = None
+    """Arbitrary additional args for custom beam-search logits processing."""

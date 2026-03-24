@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import os
 import contextlib
 import json
 import time
@@ -60,6 +61,13 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 from vllm.entrypoints.utils import create_error_response
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import init_logger
+from vllm.logits_process import (
+    get_trie_constraint_completion_suffix,
+    get_trie_constraint_forced_prefix_ids,
+    get_trie_constraint_max_generation_tokens,
+    with_trie_constraint_forced_prefix_consumed,
+    with_trie_constraint_prompt_len,
+)
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput, PoolingRequestOutput, RequestOutput
@@ -84,6 +92,11 @@ from vllm.utils.async_utils import (
 )
 
 logger = init_logger(__name__)
+
+
+def _trie_constraint_debug_enabled() -> bool:
+    debug_value = os.environ.get("VLLM_TRIE_CONSTRAINT_DEBUG", "")
+    return debug_value.lower() in {"1", "true", "yes", "on"}
 
 
 class RendererRequest(Protocol):
@@ -196,6 +209,16 @@ class OpenAIServing:
         temperature = params.temperature
         length_penalty = params.length_penalty
         include_stop_str_in_output = params.include_stop_str_in_output
+        forced_prefix_ids = get_trie_constraint_forced_prefix_ids(params.extra_args)
+        runtime_extra_args = with_trie_constraint_forced_prefix_consumed(
+            params.extra_args
+        )
+        trie_max_tokens = get_trie_constraint_max_generation_tokens(
+            params.extra_args,
+            include_forced_prefix=False,
+        )
+        if trie_max_tokens is not None:
+            max_tokens = min(max_tokens, trie_max_tokens)
 
         tokenizer = self.renderer.get_tokenizer()
         eos_token_id = tokenizer.eos_token_id
@@ -218,11 +241,26 @@ class OpenAIServing:
             logprobs=logprobs_num,
             max_tokens=1,
             temperature=temperature,
+            extra_args=with_trie_constraint_prompt_len(
+                runtime_extra_args,
+                tokenized_length,
+            ),
+            skip_clone=True,
         )
+        if params.extra_args and _trie_constraint_debug_enabled():
+            logger.info(
+                "OpenAI beam search start: request_id=%s beam_width=%d "
+                "max_tokens=%d tokenized_length=%d trie_max_tokens=%s",
+                request_id,
+                beam_width,
+                max_tokens,
+                tokenized_length,
+                trie_max_tokens,
+            )
         all_beams = [
             BeamSearchSequence(
                 orig_prompt=prompt,
-                tokens=prompt_token_ids,
+                tokens=prompt_token_ids + forced_prefix_ids,
                 cum_logprob=0,
                 logprobs=[],
                 lora_request=lora_request,
@@ -230,9 +268,43 @@ class OpenAIServing:
         ]
         completed = []
 
-        for _ in range(max_tokens):
+        for step in range(max_tokens):
+            filtered_beams = []
+            for beam in all_beams:
+                completion_suffix = get_trie_constraint_completion_suffix(
+                    runtime_extra_args,
+                    prompt_token_ids,
+                    beam.tokens[tokenized_length:],
+                )
+                if completion_suffix is not None:
+                    completed.append(
+                        BeamSearchSequence(
+                            orig_prompt=prompt,
+                            tokens=beam.tokens + completion_suffix,
+                            logprobs=list(beam.logprobs),
+                            lora_request=beam.lora_request,
+                            cum_logprob=beam.cum_logprob,
+                            finish_reason="stop",
+                            stop_reason=completion_suffix[-1],
+                        )
+                    )
+                else:
+                    filtered_beams.append(beam)
+            all_beams = filtered_beams
+            if not all_beams:
+                break
+
             tasks = []
             request_id_batch = f"{request_id}-{random_uuid()}"
+
+            if params.extra_args and _trie_constraint_debug_enabled():
+                logger.info(
+                    "OpenAI beam search step %d/%d: request_id=%s active_beams=%d",
+                    step + 1,
+                    max_tokens,
+                    request_id,
+                    len(all_beams),
+                )
 
             for i, beam in enumerate(all_beams):
                 prompt_item = beam.get_prompt()
@@ -252,6 +324,16 @@ class OpenAIServing:
                 tasks.append(task)
 
             output = [x[0] for x in await asyncio.gather(*tasks)]
+
+            if params.extra_args and _trie_constraint_debug_enabled():
+                logger.info(
+                    "OpenAI beam search step %d/%d completed engine call: "
+                    "request_id=%s outputs=%d",
+                    step + 1,
+                    max_tokens,
+                    request_id,
+                    len(output),
+                )
 
             new_beams = []
             # Store all new tokens generated by beam
