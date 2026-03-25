@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeAlias
@@ -24,6 +25,9 @@ to sample from."""
 logger = init_logger(__name__)
 
 TRIE_CONSTRAINT_EXTRA_ARG_KEY = "trie_constraint"
+TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY = "trie_key"
+_TRIE_CONSTRAINT_CACHE: dict[str, Any] = {}
+_TRIE_CONSTRAINT_CACHE_LOCK = threading.Lock()
 
 
 def _trie_constraint_debug_enabled() -> bool:
@@ -49,8 +53,9 @@ class TrieConstraintConfig:
 class TrieConstraintSpec:
     """Request payload for trie-constrained decoding."""
 
-    trie: Any
+    trie: Any | None
     config: TrieConstraintConfig
+    trie_key: str | None = None
 
 
 def _serialize_trie_constraint_config(
@@ -69,13 +74,18 @@ def _serialize_trie_constraint_config(
 
 
 def _serialize_trie_constraint_spec(
-    trie: Any,
+    trie: Any | None,
     config: TrieConstraintConfig,
+    trie_key: str | None = None,
 ) -> dict[str, Any]:
-    return {
-        "trie": trie,
+    spec = {
         "config": _serialize_trie_constraint_config(config),
     }
+    if trie is not None:
+        spec["trie"] = trie
+    if trie_key is not None:
+        spec[TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY] = trie_key
+    return spec
 
 
 class SerializedTrieConstraint:
@@ -103,6 +113,23 @@ class SerializedTrieConstraint:
             if node is None:
                 return []
         return list(node.get("children", {}).keys())
+
+
+def _register_trie_constraint(trie_key: str, trie: Any) -> Any:
+    if not trie_key:
+        raise ValueError("trie constraint trie_key must be a non-empty string")
+    with _TRIE_CONSTRAINT_CACHE_LOCK:
+        cached_trie = _TRIE_CONSTRAINT_CACHE.get(trie_key)
+        if cached_trie is not None:
+            return cached_trie
+        _TRIE_CONSTRAINT_CACHE[trie_key] = trie
+        return trie
+
+
+def register_trie_constraint(trie_key: str, trie: Any) -> str:
+    resolved_trie = _resolve_trie_constraint_trie(trie)
+    _register_trie_constraint(trie_key, resolved_trie)
+    return trie_key
 
 
 class TrieConstraint:
@@ -323,6 +350,20 @@ def _coerce_trie_constraint_config(
     return cfg
 
 
+def _resolve_trie_constraint_trie(trie: Any) -> Any:
+    if isinstance(trie, Mapping):
+        trie_type = trie.get("trie_type")
+        if trie_type == "semantic_token_trie":
+            trie = SerializedTrieConstraint(trie)
+
+    get_allowed_tokens = getattr(trie, "get_allowed_tokens", None)
+    if not callable(get_allowed_tokens):
+        raise ValueError(
+            "trie constraint trie must provide a callable get_allowed_tokens(prefix)"
+        )
+    return trie
+
+
 def _coerce_trie_constraint_spec(
     spec: TrieConstraintSpec | Mapping[str, Any],
 ) -> TrieConstraintSpec:
@@ -331,6 +372,7 @@ def _coerce_trie_constraint_spec(
     elif isinstance(spec, Mapping):
         spec_dict = dict(spec)
         trie = spec_dict.pop("trie", None)
+        trie_key = spec_dict.pop(TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY, None)
         if "config" in spec_dict:
             config_value = spec_dict.pop("config")
             if spec_dict:
@@ -341,29 +383,34 @@ def _coerce_trie_constraint_spec(
             config = _coerce_trie_constraint_config(config_value)
         else:
             config = _coerce_trie_constraint_config(spec_dict)
-        trie_spec = TrieConstraintSpec(trie=trie, config=config)
+        trie_spec = TrieConstraintSpec(trie=trie, config=config, trie_key=trie_key)
     else:
         raise TypeError(
             "trie constraint spec must be a TrieConstraintSpec or mapping"
         )
 
-    if trie_spec.trie is None:
-        raise ValueError("trie constraint spec requires a trie instance")
-
-    if isinstance(trie_spec.trie, Mapping):
-        trie_type = trie_spec.trie.get("trie_type")
-        if trie_type == "semantic_token_trie":
-            trie_spec = TrieConstraintSpec(
-                trie=SerializedTrieConstraint(trie_spec.trie),
-                config=trie_spec.config,
+    trie = trie_spec.trie
+    if trie_spec.trie_key is not None:
+        with _TRIE_CONSTRAINT_CACHE_LOCK:
+            cached_trie = _TRIE_CONSTRAINT_CACHE.get(trie_spec.trie_key)
+        if cached_trie is not None:
+            trie = cached_trie
+        elif trie is not None:
+            trie = _register_trie_constraint(
+                trie_spec.trie_key,
+                _resolve_trie_constraint_trie(trie),
             )
 
-    get_allowed_tokens = getattr(trie_spec.trie, "get_allowed_tokens", None)
-    if not callable(get_allowed_tokens):
+    if trie is None:
         raise ValueError(
-            "trie constraint trie must provide a callable get_allowed_tokens(prefix)"
+            "trie constraint spec requires a trie instance or cached trie_key"
         )
-    return trie_spec
+
+    return TrieConstraintSpec(
+        trie=_resolve_trie_constraint_trie(trie),
+        config=trie_spec.config,
+        trie_key=trie_spec.trie_key,
+    )
 
 
 def _get_trie_constraint_spec(
@@ -413,14 +460,23 @@ def get_trie_logits_processor(
 
 
 def build_trie_constraint_extra_args(
-    trie: Any,
+    trie: Any | None,
     config: TrieConstraintConfig | Mapping[str, Any],
+    *,
+    trie_key: str | None = None,
 ) -> dict[str, Any]:
+    if trie is None and trie_key is None:
+        raise ValueError(
+            "trie constraint extra_args require a trie instance or trie_key"
+        )
     cfg = _coerce_trie_constraint_config(config)
+    if trie is not None and trie_key is not None:
+        register_trie_constraint(trie_key, trie)
     return {
         TRIE_CONSTRAINT_EXTRA_ARG_KEY: _serialize_trie_constraint_spec(
             trie=trie,
             config=cfg,
+            trie_key=trie_key,
         )
     }
 
@@ -440,13 +496,17 @@ def with_trie_constraint_prompt_len(
         return dict(extra_args)
 
     trie = spec.trie
+    trie_key = spec.trie_key
     if isinstance(raw_spec, Mapping) and "trie" in raw_spec:
         trie = raw_spec["trie"]
+    if isinstance(raw_spec, Mapping):
+        trie_key = raw_spec.get(TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY, trie_key)
 
     patched_extra_args = dict(extra_args)
     patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY] = _serialize_trie_constraint_spec(
         trie=trie,
         config=replace(spec.config, prompt_len=prompt_len),
+        trie_key=trie_key,
     )
     return patched_extra_args
 
@@ -472,13 +532,17 @@ def with_trie_constraint_forced_prefix_consumed(
         return dict(extra_args)
 
     trie = spec.trie
+    trie_key = spec.trie_key
     if isinstance(raw_spec, Mapping) and "trie" in raw_spec:
         trie = raw_spec["trie"]
+    if isinstance(raw_spec, Mapping):
+        trie_key = raw_spec.get(TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY, trie_key)
 
     patched_extra_args = dict(extra_args)
     patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY] = _serialize_trie_constraint_spec(
         trie=trie,
         config=replace(spec.config, forced_prefix_ids=[]),
+        trie_key=trie_key,
     )
     return patched_extra_args
 

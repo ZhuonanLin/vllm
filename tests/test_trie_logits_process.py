@@ -47,6 +47,7 @@ def _load_logits_process_module():
 
 logits_process = _load_logits_process_module()
 TRIE_CONSTRAINT_EXTRA_ARG_KEY = logits_process.TRIE_CONSTRAINT_EXTRA_ARG_KEY
+TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY = logits_process.TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY
 TrieConstraintConfig = logits_process.TrieConstraintConfig
 build_trie_constraint_extra_args = logits_process.build_trie_constraint_extra_args
 get_trie_logits_processor = logits_process.get_trie_logits_processor
@@ -63,6 +64,7 @@ with_trie_constraint_forced_prefix_consumed = (
     logits_process.with_trie_constraint_forced_prefix_consumed
 )
 with_trie_constraint_prompt_len = logits_process.with_trie_constraint_prompt_len
+register_trie_constraint = logits_process.register_trie_constraint
 
 
 class FakeTrie:
@@ -157,6 +159,7 @@ def test_beam_prompt_len_patch_preserves_original_config():
             end_id=11,
             prompt_len=None,
         ),
+        trie_key="prompt-len-preserve",
     )
 
     patched_extra_args = with_trie_constraint_prompt_len(extra_args, 3)
@@ -166,6 +169,12 @@ def test_beam_prompt_len_patch_preserves_original_config():
     )
     assert isinstance(patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY], dict)
     assert patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY]["trie"] is trie
+    assert (
+        patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY][
+            TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY
+        ]
+        == "prompt-len-preserve"
+    )
 
     processor = get_trie_logits_processor(patched_extra_args)
     logits = torch.arange(128, dtype=torch.float32)
@@ -185,11 +194,13 @@ def test_build_trie_constraint_extra_args_returns_msgpack_safe_mapping():
             prompt_len=None,
             forced_prefix_ids=[7, 8, 10],
         ),
+        trie_key="msgpack-safe",
     )
 
     spec = extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY]
     assert isinstance(spec, dict)
     assert spec["trie"] == trie_payload
+    assert spec[TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY] == "msgpack-safe"
     assert spec["config"] == {
         "start_id": 10,
         "end_id": 11,
@@ -200,6 +211,91 @@ def test_build_trie_constraint_extra_args_returns_msgpack_safe_mapping():
         "forced_prefix_ids": [7, 8, 10],
         "on_forced_prefix_mismatch": "eos",
     }
+
+
+def test_trie_constraint_cache_key_reuses_resolved_serialized_trie():
+    trie_payload_a = {
+        "trie_type": "semantic_token_trie",
+        "root": {
+            "children": {
+                20: {
+                    "children": {
+                        30: {
+                            "children": {},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    trie_payload_b = {
+        "trie_type": "semantic_token_trie",
+        "root": {
+            "children": {
+                20: {
+                    "children": {
+                        30: {
+                            "children": {},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    config = TrieConstraintConfig(
+        start_id=10,
+        end_id=11,
+        prompt_len=2,
+    )
+    extra_args_a = build_trie_constraint_extra_args(
+        trie_payload_a,
+        config,
+        trie_key="serialized-cache-reuse",
+    )
+    extra_args_b = build_trie_constraint_extra_args(
+        trie_payload_b,
+        config,
+        trie_key="serialized-cache-reuse",
+    )
+
+    spec_a = logits_process._get_trie_constraint_spec(extra_args_a)
+    spec_b = logits_process._get_trie_constraint_spec(extra_args_b)
+
+    assert spec_a is not None
+    assert spec_b is not None
+    assert spec_a.trie is spec_b.trie
+
+
+def test_key_only_trie_constraint_extra_args_work_after_registration():
+    trie_payload = {
+        "trie_type": "semantic_token_trie",
+        "root": {
+            "children": {
+                20: {
+                    "children": {},
+                }
+            }
+        },
+    }
+    register_trie_constraint("key-only-trie", trie_payload)
+
+    processor = get_trie_logits_processor(
+        build_trie_constraint_extra_args(
+            None,
+            TrieConstraintConfig(
+                start_id=10,
+                end_id=11,
+                prompt_len=2,
+            ),
+            trie_key="key-only-trie",
+        )
+    )
+
+    logits = torch.arange(128, dtype=torch.float32)
+    out = processor([1, 2], [10], logits.clone())
+
+    assert _finite_token_ids(out) == {20}
+    assert out[20].item() == 20.0
 
 
 def test_serialized_trie_inferrs_max_sid_len_when_missing():
@@ -289,6 +385,7 @@ def test_with_trie_constraint_forced_prefix_consumed_clears_forced_prefix():
             prompt_len=2,
             forced_prefix_ids=[7, 8, 10],
         ),
+        trie_key="forced-prefix-preserve",
     )
 
     assert get_trie_constraint_forced_prefix_ids(extra_args) == [7, 8, 10]
@@ -296,6 +393,12 @@ def test_with_trie_constraint_forced_prefix_consumed_clears_forced_prefix():
     consumed_extra_args = with_trie_constraint_forced_prefix_consumed(extra_args)
     assert get_trie_constraint_forced_prefix_ids(consumed_extra_args) == []
     assert consumed_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY]["trie"] == trie_payload
+    assert (
+        consumed_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY][
+            TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY
+        ]
+        == "forced-prefix-preserve"
+    )
 
 
 def test_get_trie_constraint_completion_suffix_stops_at_depth_without_extra_step():
