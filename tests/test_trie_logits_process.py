@@ -298,6 +298,68 @@ def test_key_only_trie_constraint_extra_args_work_after_registration():
     assert out[20].item() == 20.0
 
 
+def test_key_only_prompt_len_patch_keeps_trie_out_of_extra_args():
+    trie_payload = {
+        "trie_type": "semantic_token_trie",
+        "root": {
+            "children": {
+                20: {
+                    "children": {
+                        30: {
+                            "children": {},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    register_trie_constraint("key-only-prompt-len", trie_payload)
+    extra_args = build_trie_constraint_extra_args(
+        None,
+        TrieConstraintConfig(
+            start_id=10,
+            end_id=11,
+            prompt_len=None,
+        ),
+        trie_key="key-only-prompt-len",
+    )
+
+    patched_extra_args = with_trie_constraint_prompt_len(extra_args, 2)
+    spec = patched_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY]
+
+    assert "trie" not in spec
+    assert spec[TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY] == "key-only-prompt-len"
+
+    processor = get_trie_logits_processor(patched_extra_args)
+    logits = torch.arange(128, dtype=torch.float32)
+    out = processor([1, 2], [10, 20], logits.clone())
+
+    assert _finite_token_ids(out) == {30}
+    assert out[30].item() == 30.0
+
+
+def test_key_only_forced_prefix_patch_keeps_trie_out_of_extra_args():
+    trie_payload = {"trie_type": "semantic_token_trie", "root": {"children": {}}}
+    register_trie_constraint("key-only-forced-prefix", trie_payload)
+    extra_args = build_trie_constraint_extra_args(
+        None,
+        TrieConstraintConfig(
+            start_id=10,
+            end_id=11,
+            prompt_len=2,
+            forced_prefix_ids=[7, 8, 10],
+        ),
+        trie_key="key-only-forced-prefix",
+    )
+
+    consumed_extra_args = with_trie_constraint_forced_prefix_consumed(extra_args)
+    spec = consumed_extra_args[TRIE_CONSTRAINT_EXTRA_ARG_KEY]
+
+    assert "trie" not in spec
+    assert spec[TRIE_CONSTRAINT_TRIE_KEY_ARG_KEY] == "key-only-forced-prefix"
+    assert get_trie_constraint_forced_prefix_ids(consumed_extra_args) == []
+
+
 def test_serialized_trie_inferrs_max_sid_len_when_missing():
     trie_payload = {
         "trie_type": "semantic_token_trie",

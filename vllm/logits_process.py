@@ -495,7 +495,7 @@ def with_trie_constraint_prompt_len(
     if spec is None or spec.config.prompt_len is not None:
         return dict(extra_args)
 
-    trie = spec.trie
+    trie = spec.trie if spec.trie_key is None else None
     trie_key = spec.trie_key
     if isinstance(raw_spec, Mapping) and "trie" in raw_spec:
         trie = raw_spec["trie"]
@@ -531,7 +531,7 @@ def with_trie_constraint_forced_prefix_consumed(
     if spec is None or not spec.config.forced_prefix_ids:
         return dict(extra_args)
 
-    trie = spec.trie
+    trie = spec.trie if spec.trie_key is None else None
     trie_key = spec.trie_key
     if isinstance(raw_spec, Mapping) and "trie" in raw_spec:
         trie = raw_spec["trie"]
