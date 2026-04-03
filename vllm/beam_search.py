@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from vllm.inputs import (
@@ -19,7 +20,20 @@ def get_decoder_prompt_token_ids(
     prompt: TokensInput | MultiModalInput | EncoderDecoderInput,
 ) -> list[int]:
     decoder_prompt = prompt if prompt["type"] != "enc_dec" else prompt["decoder_prompt"]
-    return decoder_prompt["prompt_token_ids"]
+    token_ids = decoder_prompt["prompt_token_ids"]
+    if isinstance(token_ids, Mapping):
+        token_ids = token_ids["input_ids"]
+    if hasattr(token_ids, "tolist"):
+        token_ids = token_ids.tolist()
+    if not isinstance(token_ids, list):
+        token_ids = list(token_ids)
+    if token_ids and isinstance(token_ids[0], list):
+        if len(token_ids) != 1:
+            raise ValueError(
+                "Beam search expects prompt_token_ids for a single prompt"
+            )
+        token_ids = token_ids[0]
+    return [int(token_id) for token_id in token_ids]
 
 
 @dataclass
